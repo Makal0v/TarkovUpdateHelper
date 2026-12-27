@@ -18,7 +18,6 @@
 - 写缓存前会检测缓存是否 2 秒内刚被启动器写过（还在下载）→ 提示先点暂停，不硬覆盖
 - 「小流量分片验证」：只下前 3 个 4 MiB 分块并校验 SHA-256，验证完清理
 - 首次打开弹使用教程；界面显示代理/出口 IP、目标游戏徽标
-- 支持命令行写缓存（`--write-cache` / `--unmark-last`）
 
 ## 使用步骤
 
@@ -35,32 +34,6 @@
 1. 打开启动器（显示「更新」即可，不用等下载）。
 2. 运行工具直接点「写入启动器缓存」——Temp 缓存已被启动器清空时，会按格式重建 `.mcd`。
 3. 启动器点「更新」：会认出缓存，补最后 5 块 → 校验 → 安装。
-
-## 下载 / 构建
-
-发布包由 `release.ps1` 生成在 `dist/`（需要 Windows x64 + .NET SDK 9）：
-
-```powershell
-dotnet build TarkovUpdateHelper.csproj -c Release
-pwsh ./release.ps1 -Version v21
-```
-
-| 文件 | 说明 |
-| --- | --- |
-| `TarkovUpdateHelper-win64-<Version>.exe` | 自包含单文件 exe（IL 裁剪，约 25 MB；无需 .NET 运行时），直接下载即用 |
-| `TarkovUpdateHelper-win64-<Version>-lite.zip` | 框架依赖版（约 0.1 MB，需要 .NET 9 Desktop Runtime；内含 4 个程序文件 + `README.md`） |
-| `TarkovUpdateHelper-source.zip` | 源码包（含 `docs/`、`LICENSE`、`README.md`、`release.ps1`；仅本地构建用，不上传 Release） |
-
-`-Version vNN` 会写进 exe 版本元数据（`FileVersion 1.0.NN.0`、`ProductVersion vNN`、版权 `MIT License`）。
-
-## 命令行
-
-```
-TarkovUpdateHelper.exe --write-cache <updatePath> <tempFolder> <urlPath> [leave] [cacheFileNameHint]
-TarkovUpdateHelper.exe --unmark-last <mcdPath> <leaveLast>
-```
-
-`--write-cache` 与界面「写入启动器缓存」相同（结果写到 `<updatePath 目录>\cache_write_result.txt`，`leave` 默认 5）；`--unmark-last` 把最后 N 块改成未完成；不带参数启动 GUI。
 
 ## 数据位置
 
