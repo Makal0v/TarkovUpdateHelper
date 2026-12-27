@@ -63,7 +63,8 @@ Compress-Archive -Path (Join-Path $liteStage '*') -DestinationPath $liteZip -For
 
 $sourceItems = @('*.cs', '*.csproj', 'README.md', 'LICENSE', 'release.ps1', '.gitignore') |
     ForEach-Object { Join-Path $root $_ }
-Compress-Archive -Path $sourceItems -DestinationPath $srcZip -Force
+# docs 目录整体加入（保留 docs/INTERNALS.md 路径）
+Compress-Archive -Path ($sourceItems + @((Join-Path $root 'docs'))) -DestinationPath $srcZip -Force
 
 Get-FileHash -Algorithm SHA256 $selfZip, $liteZip, $srcZip |
     ForEach-Object { "{0}  {1}" -f $_.Hash, (Split-Path $_.Path -Leaf) }
