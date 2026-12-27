@@ -116,7 +116,7 @@ TarkovUpdateHelper.exe --unmark-last <mcdPath> <leaveLast>
 
 ```powershell
 dotnet build TarkovUpdateHelper.csproj -c Release
-pwsh ./release.ps1 -Version v18
+pwsh ./release.ps1 -Version v21
 ```
 
 `release.ps1` 在 `dist/` 下生成三个包并打印 SHA-256：
@@ -127,7 +127,7 @@ pwsh ./release.ps1 -Version v18
 | `TarkovUpdateHelper-win64-<Version>-lite.zip` | 框架依赖版（需 .NET 9 Desktop Runtime，约 0.2 MB），另含 `LICENSE`、`README.md` |
 | `TarkovUpdateHelper-source.zip` | 源码包（不含 bin/obj/.vs） |
 
-`-Version v18` 会同时写进 exe 的版本元数据（`FileVersion 1.0.18.0`、`ProductVersion v18`、版权 `MIT License`）；非 `vNN` 写法时为 `1.0.0` / `dev`。
+`-Version v21` 会同时写进 exe 的版本元数据（`FileVersion 1.0.21.0`、`ProductVersion v21`、版权 `MIT License`）；非 `vNN` 写法时为 `1.0.0` / `dev`。
 
 ## 项目文件说明
 
@@ -144,7 +144,7 @@ pwsh ./release.ps1 -Version v18
 | `TutorialForm.cs` | 「使用教程」小窗（深色模态，客户区 560×380 / 外框约 576×419，无滚动条，右下「知道了」，Enter/Esc 关闭）。 |
 | `README.md` | 本说明。 |
 | `LICENSE` | MIT 许可证。 |
-| `release.ps1` | 发布脚本：`pwsh ./release.ps1 -Version v18` → 在 `dist/` 生成自包含单文件 zip（IL 裁剪：`PublishTrimmed=true` + `TrimMode=partial` + `_SuppressWinFormsTrimError=true`）、lite（框架依赖）zip、源码 zip（两个二进制包里附带 `LICENSE`、`README.md`），把 `-Version` 写进程序集版本（`v18` → `1.0.18.0`），并打印 SHA-256。 |
+| `release.ps1` | 发布脚本：`pwsh ./release.ps1 -Version v21` → 在 `dist/` 生成自包含单文件 zip（IL 裁剪：`PublishTrimmed=true` + `TrimMode=partial` + `_SuppressWinFormsTrimError=true`）、lite（框架依赖）zip、源码 zip（两个二进制包里附带 `LICENSE`、`README.md`），把 `-Version` 写进程序集版本（`v21` → `1.0.21.0`），并打印 SHA-256。 |
 | `.gitignore` | 忽略 `.vs/ bin/ obj/ dist/ work/ *.user`。 |
 
 运行时文件（不在仓库里）：
@@ -168,7 +168,8 @@ pwsh ./release.ps1 -Version v18
 - **启动器重启会让 `.mcd` 被删、进度归零**（启动器自身行为）；工具只能在它之后重建 `.mcd`、让它在点「更新」时认账，没法让启动器保留旧缓存。
 - **依赖未公开的 `.bsgu.mcd` 格式**：缓存格式来自对实战更新（1.3.5.1 → 1.4.0.0，启动器 15.2.0.4748；Arena 0.6.3.0 → 0.7.0.0）的实测，是非官方工具，BSG 以后改动启动器可能失效（格式变动时工具会报「缓存文件尾部格式标记不匹配」而不是写坏缓存）。
   若启动器不认缓存，删掉 Temp 里生成的 `.mcd` 重新开始更新即可。
-- **已端到端验证**（2026-12-28，v18 全量包，EFT 1.3.5.1.49322 → 1.4.0.0.49581）：启动器点更新 → 暂停 → 工具下载 10.2 GB 到暂存 → 写入启动器缓存（已标记 1949/1954，旧缓存留 `.bak`）→ 启动器点继续补 5 块（24.83 MB）→ `ConsistencyChecking` → `InstallingUpdate` → `ReadyToGame`、`Version 1.4.0.0.49581 does not need update`，游戏 exe 版本 1.4.0.49581。
+- **已端到端验证（EFT）**（2026-12-28，v18 全量包，1.3.5.1.49322 → 1.4.0.0.49581）：启动器点更新 → 暂停 → 工具下载 10.2 GB 到暂存 → 写入启动器缓存（已标记 1949/1954，旧缓存留 `.bak`）→ 启动器点继续补 5 块（24.83 MB）→ `ConsistencyChecking` → `InstallingUpdate` → `ReadyToGame`、`Version 1.4.0.0.49581 does not need update`，游戏 exe 版本 1.4.0.49581。
+- **已端到端验证（EFT: Arena）**（2026-12-28，**v21 裁剪版**，0.6.3.0.49246 → 0.7.0.0.49595）：工具下载 6.69 GB 写缓存（1365/1370）→ 启动器补 5 块（24.12 MB）→ 自动下 154 MB 小补丁 → 两次安装 `successfully installed` → `CI checking successful in 2s` → `ReadyToGame`、`Version 0.7.0.0.49595 does not need update`。
 - 未端到端验证：留 1 块（默认 5 块已验证）；真断网下的自动重连（仅代码逻辑）；EFT: Arena 的 `.mcd` 自动重建（合成测试通过，未走完整启动器流程）。
 - **全量包做了 IL 裁剪**（`PublishTrimmed` + `TrimMode=partial`，用 `_SuppressWinFormsTrimError` 放开 WinForms 的官方限制）：自包含单文件 50 MB → 约 25 MB。已测启动、读日志、CLI 写缓存、`小流量分片验证`、下载/暂停/取消；WinForms 裁剪属官方「不推荐」路径，如遇异常可改用 lite 包或从源码不自裁剪构建。
 

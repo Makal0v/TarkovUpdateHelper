@@ -26,7 +26,7 @@ New-Item -ItemType Directory -Path $out, $work -Force | Out-Null
 
 # v18 → 1.0.18；其它写法（dev 等）保持 1.0.0
 $msVersion = if ($Version -match '^v(\d+)$') { "1.0.$([int]$Matches[1])" } else { '1.0.0' }
-$versionArgs = @("-p:Version=$msVersion", "-p:FileVersion=$msVersion.0", "-p:AssemblyVersion=$msVersion.0", "-p:InformationalVersion=$Version")
+$versionArgs = @("-p:Version=$msVersion", "-p:FileVersion=$msVersion.0", "-p:AssemblyVersion=$msVersion.0", "-p:InformationalVersion=$Version", "-p:IncludeSourceRevisionInInformationalVersion=false")
 
 $selfContained = Join-Path $work 'self-contained'
 $frameworkDependent = Join-Path $work 'framework-dependent'
