@@ -1,0 +1,22 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net9.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>TarkovUpdateHelper</AssemblyName>
+    <RootNamespace>TarkovUpdateHelper</RootNamespace>
+    <Product>Tarkov Update Helper</Product>
+    <AssemblyTitle>Tarkov Update Helper</AssemblyTitle>
+    <Company>TarkovUpdateHelper</Company>
+    <Copyright>MIT License</Copyright>
+    <Description>《逃离塔科夫》官方启动器的本地辅助下载器（非官方，MIT）</Description>
+    <Version>1.0.0</Version>
+    <FileVersion>1.0.0.0</FileVersion>
+    <AssemblyVersion>1.0.0.0</AssemblyVersion>
+    <InformationalVersion>dev</InformationalVersion>
+  </PropertyGroup>
+
+</Project>
