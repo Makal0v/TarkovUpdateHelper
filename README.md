@@ -47,9 +47,9 @@ pwsh ./release.ps1 -Version v21
 
 | 文件 | 说明 |
 | --- | --- |
-| `TarkovUpdateHelper-win64-<Version>.zip` | 自包含单文件 exe（IL 裁剪，约 25 MB；无需 .NET 运行时），附 `LICENSE`、`README.md` |
-| `TarkovUpdateHelper-win64-<Version>-lite.zip` | 框架依赖版（约 0.2 MB，需要 .NET 9 Desktop Runtime），附 `LICENSE`、`README.md` |
-| `TarkovUpdateHelper-source.zip` | 源码包（含 `docs/`、`LICENSE`、`README.md`、`release.ps1`） |
+| `TarkovUpdateHelper-win64-<Version>.exe` | 自包含单文件 exe（IL 裁剪，约 25 MB；无需 .NET 运行时），直接下载即用 |
+| `TarkovUpdateHelper-win64-<Version>-lite.zip` | 框架依赖版（约 0.1 MB，需要 .NET 9 Desktop Runtime；内含 4 个程序文件 + `README.md`） |
+| `TarkovUpdateHelper-source.zip` | 源码包（含 `docs/`、`LICENSE`、`README.md`、`release.ps1`；仅本地构建用，不上传 Release） |
 
 `-Version vNN` 会写进 exe 版本元数据（`FileVersion 1.0.NN.0`、`ProductVersion vNN`、版权 `MIT License`）。
 
