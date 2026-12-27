@@ -739,7 +739,10 @@ public partial class Form1 : Form
             const long launcherChunk = 5242880;
             var launcherChunks = (total + launcherChunk - 1) / launcherChunk;
             var leaveCount = testOnly ? 0 : Math.Clamp((int)leaveChunksNum.Value, 1, (int)Math.Max(1, launcherChunks - 1));
-            var downloadEnd = Math.Min(total, (launcherChunks - leaveCount) * launcherChunk);
+            // 小流量验证只下前 3 个 4 MiB 分块（最多 12 MiB），不要把整包拉下来。
+            var downloadEnd = testOnly
+                ? Math.Min(total, 3L * chunkSize)
+                : Math.Min(total, (launcherChunks - leaveCount) * launcherChunk);
             var chunkCount = (int)((downloadEnd + chunkSize - 1) / chunkSize);
             var transferLength = downloadEnd;
             var fileLength = testOnly ? downloadEnd : total;

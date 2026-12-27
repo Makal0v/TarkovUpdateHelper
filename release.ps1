@@ -32,9 +32,13 @@ $selfContained = Join-Path $work 'self-contained'
 $frameworkDependent = Join-Path $work 'framework-dependent'
 $common = @('-c', 'Release', '-r', 'win-x64', '-p:DebugType=none', '-p:DebugSymbols=false') + $versionArgs
 
+# 自包含全量包启用 IL 裁剪（WinForms 官方不支持裁剪，用 _SuppressWinFormsTrimError 放开：
+# 未裁剪单文件 50 MB → 裁剪后约 25 MB）。TrimMode=partial 只裁框架库，保留本程序集原样。
 dotnet publish $proj @common --self-contained true `
     -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
-    -p:EnableCompressionInSingleFile=true -o $selfContained
+    -p:EnableCompressionInSingleFile=true `
+    -p:PublishTrimmed=true -p:_SuppressWinFormsTrimError=true -p:TrimMode=partial `
+    -o $selfContained
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish (self-contained) failed: $LASTEXITCODE" }
 
 dotnet publish $proj @common --self-contained false -o $frameworkDependent
