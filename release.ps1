@@ -6,7 +6,7 @@
     在 dist/ 下生成：
       TarkovUpdateHelper-win64-<Version>.exe        自包含单文件 exe（IL 裁剪，约 25 MB，无需 .NET 运行时）——直接是单个 exe，不再压缩成 zip
       TarkovUpdateHelper-win64-<Version>-lite.zip   框架依赖版（需 .NET 9 Desktop Runtime，约 0.1 MB；内含 4 个程序文件 + README.md，不带 LICENSE）
-      TarkovUpdateHelper-source.zip                 源码包（含 docs/、LICENSE、README.md、release.ps1；仅本地构建用，不上传 Release）
+      TarkovUpdateHelper-source.zip                 源码包（含 LICENSE、README.md、release.ps1；仅本地构建用，不上传 Release）
     -Version 形如 v21 时写进 exe 的版本元数据为 1.0.21.0（ProductVersion 为 v21）。
     最后打印各产物的 SHA-256。
 .EXAMPLE
@@ -59,8 +59,7 @@ Compress-Archive -Path (Join-Path $liteStage '*') -DestinationPath $liteZip -For
 
 $sourceItems = @('*.cs', '*.csproj', 'README.md', 'LICENSE', 'release.ps1', '.gitignore') |
     ForEach-Object { Join-Path $root $_ }
-# docs 目录整体加入（保留 docs/INTERNALS.md 路径）
-Compress-Archive -Path ($sourceItems + @((Join-Path $root 'docs'))) -DestinationPath $srcZip -Force
+Compress-Archive -Path $sourceItems -DestinationPath $srcZip -Force
 
 Get-FileHash -Algorithm SHA256 $selfExe, $liteZip, $srcZip |
     ForEach-Object { "{0}  {1}" -f $_.Hash, (Split-Path $_.Path -Leaf) }

@@ -4,3 +4,4 @@ obj/
 dist/
 work/
 *.user
+docs/INTERNALS.md
