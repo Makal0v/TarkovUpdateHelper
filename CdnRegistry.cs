@@ -12,6 +12,23 @@ internal sealed class CdnRegistryEntry
 
 internal static class CdnRegistry
 {
+    // 内置默认节点（历史日志里出现过、实测可用）。新用户 / 清过记录也能直接选这些节点。
+    private static readonly string[] DefaultHosts =
+    {
+        "cdn-11.eft-store.com",
+        "cdn-14.eft-store.com",
+        "node06-102.eft-store.com",
+        "node06-103.eft-store.com",
+        "node06-104.eft-store.com",
+        "node06-105.eft-store.com",
+        "node06-106.eft-store.com",
+        "node06-107.eft-store.com",
+        "node06-108.eft-store.com",
+        "node06-109.eft-store.com",
+        "node06-113.eft-store.com",
+        "node06-114.eft-store.com",
+    };
+
     public static string Folder => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TarkovUpdateHelper");
     public static string FilePath => Path.Combine(Folder, "cdn_hosts.tsv");
 
@@ -41,6 +58,14 @@ internal static class CdnRegistry
         var entries = Load();
         var byHost = entries.ToDictionary(e => e.Host, StringComparer.OrdinalIgnoreCase);
         var now = DateTime.Now;
+        foreach (var raw in DefaultHosts)
+        {
+            var h = raw.ToLowerInvariant();
+            if (byHost.ContainsKey(h)) continue;
+            var seed = new CdnRegistryEntry { Host = h, FirstSeen = now, LastSeen = now };
+            entries.Add(seed);
+            byHost[h] = seed;
+        }
         foreach (var raw in hosts)
         {
             var host = raw.Trim().ToLowerInvariant();
