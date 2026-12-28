@@ -53,6 +53,11 @@ public partial class Form1 : Form
     private readonly Label proxyLabel = new();
     private CancellationTokenSource? downloadCts;
     private volatile bool cancelRequested;
+    private System.Windows.Forms.Timer? stagingCleanupTimer;
+    private string? stagingCleanupFile;
+    private string? stagingCleanupLogPath;
+    private long stagingCleanupLogOffset;
+    private DateTime stagingCleanupDeadline;
     private static HttpClient CreateHttpClient(bool useProxy)
     {
         var handler = new SocketsHttpHandler
@@ -92,6 +97,7 @@ public partial class Form1 : Form
                 }
             }));
         };
+        FormClosed += (_, _) => StopStagingCleanup();
     }
 
     private void BuildUi()
@@ -1121,7 +1127,8 @@ public partial class Form1 : Form
             lastDownloadedUpdate = updatePath;
             status.Text = $"缓存文件已写入 · 已标记 {result.Marked}/{result.ChunkCount} 块，留 {result.Left} 块给启动器";
             var head = result.CreatedNew ? "启动器缓存已被清空，已按格式重新生成缓存文件" : "已生成缓存文件";
-            MessageBox.Show(this, $"{head}：\n{result.CachePath}\n\n已标记 {result.Marked}/{result.ChunkCount} 个分块；最后 {result.Left} 块留给启动器补下（位图全满时启动器会卡在等待中）。\n请保持启动器处于暂停状态（不要关闭它），在启动器里点继续/箭头。\n如果启动器没识别，可删除该缓存文件后重新开始更新。", "写入启动器缓存", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            MessageBox.Show(this, $"{head}：\n{result.CachePath}\n\n已标记 {result.Marked}/{result.ChunkCount} 个分块；最后 {result.Left} 块留给启动器补下（位图全满时启动器会卡在等待中）。\n请保持启动器处于暂停状态（不要关闭它），在启动器里点继续/箭头。\n如果启动器没识别，可删除该缓存文件后重新开始更新。\n\n安装完成后（启动器日志出现 successfully installed / does not need update）会自动删除暂存的 .update。", "写入启动器缓存", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            ArmStagingCleanup(updatePath);
         }
         catch (FileNotFoundException ex) when (ex.FileName is null)
         {
@@ -1139,4 +1146,87 @@ public partial class Form1 : Form
             downloadButton.Enabled = true;
         }
     }
+
+    // ---- 安装完成后自动清理暂存的 .update ----
+    // 写缓存成功后开始盯启动器日志：只扫「挂上之后追加」的内容，看到安装完成的标志就删掉暂存 .update。
+    private void ArmStagingCleanup(string updatePath)
+    {
+        StopStagingCleanup();
+        stagingCleanupFile = updatePath;
+        stagingCleanupLogPath = null;
+        stagingCleanupLogOffset = 0;
+        stagingCleanupDeadline = DateTime.UtcNow.AddHours(2);
+        var timer = new System.Windows.Forms.Timer { Interval = 3000 };
+        timer.Tick += (_, _) => CheckStagingCleanup();
+        stagingCleanupTimer = timer;
+        timer.Start();
+    }
+
+    private void StopStagingCleanup()
+    {
+        if (stagingCleanupTimer is not null)
+        {
+            stagingCleanupTimer.Stop();
+            stagingCleanupTimer.Dispose();
+            stagingCleanupTimer = null;
+        }
+        stagingCleanupFile = null;
+    }
+
+    private void CheckStagingCleanup()
+    {
+        try
+        {
+            var file = stagingCleanupFile;
+            if (string.IsNullOrEmpty(file) || !File.Exists(file)) { StopStagingCleanup(); return; }
+            if (DateTime.UtcNow > stagingCleanupDeadline) { StopStagingCleanup(); return; }
+            var folder = logsBox.Text.Trim();
+            if (!Directory.Exists(folder)) return;
+            var latest = new DirectoryInfo(folder).GetFiles("BSG_Launcher_*.log")
+                .OrderByDescending(x => x.LastWriteTimeUtc).FirstOrDefault();
+            if (latest is null) return;
+            if (stagingCleanupLogPath is null)
+            {
+                // 第一次：从当前日志末尾开始，避免把以前留下的「安装成功」当成这一次
+                stagingCleanupLogPath = latest.FullName;
+                stagingCleanupLogOffset = latest.Length;
+                return;
+            }
+            if (!string.Equals(stagingCleanupLogPath, latest.FullName, StringComparison.OrdinalIgnoreCase))
+            {
+                // 换了日志文件（跨天）：新文件从头读
+                stagingCleanupLogPath = latest.FullName;
+                stagingCleanupLogOffset = 0;
+            }
+            if (latest.Length <= stagingCleanupLogOffset) return;
+            string text;
+            long newOffset;
+            using (var fs = new FileStream(latest.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (var sr = new StreamReader(fs, Encoding.UTF8))
+            {
+                fs.Seek(stagingCleanupLogOffset, SeekOrigin.Begin);
+                text = sr.ReadToEnd();
+                newOffset = fs.Length;
+            }
+            stagingCleanupLogOffset = newOffset;
+            if (!IsInstallFinished(text)) return;
+            try
+            {
+                File.Delete(file);
+                var partial = file + ".partial";
+                if (File.Exists(partial)) File.Delete(partial);
+                DownloadState.Delete(partial);
+            }
+            catch (IOException) { return; }              // 被占用：下一个 tick 再试
+            catch (UnauthorizedAccessException) { return; }
+            StopStagingCleanup();
+            status.Text = "检测到安装完成，已自动清理暂存 .update";
+        }
+        catch { }
+    }
+
+    private static bool IsInstallFinished(string text) =>
+        text.Contains("successfully installed", StringComparison.OrdinalIgnoreCase)
+        || text.Contains("does not need update", StringComparison.OrdinalIgnoreCase)
+        || text.Contains("-> ReadyToGame", StringComparison.Ordinal);
 }
