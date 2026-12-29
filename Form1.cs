@@ -42,8 +42,13 @@ public partial class Form1 : Form
     private readonly NumericUpDown concurrencyNum = new();
     private readonly CheckBox autoBestCheck = new();
     private readonly CheckBox useProxyCheck = new();
+    internal sealed record PatchEntry(string UrlPath, string Game, string FromVersion, string ToVersion, string FileName);
+
     private readonly Dictionary<string, double> hostSpeedMbps = new(StringComparer.OrdinalIgnoreCase);
-    private string? lastDownloadedUpdate;
+    private readonly List<PatchEntry> patchQueue = new();
+    private int activePatchIndex;
+    private string? primaryHost;
+    private string? lastLogFileName;
     private string? launcherTempFolder;
     private string? logCacheFileName;
     private readonly TarkovProgressBar progress = new();
@@ -52,12 +57,20 @@ public partial class Form1 : Form
     private readonly Label gameBadge = new();
     private readonly Label proxyLabel = new();
     private CancellationTokenSource? downloadCts;
+    private CancellationTokenSource? probeCts;
     private volatile bool cancelRequested;
-    private System.Windows.Forms.Timer? stagingCleanupTimer;
-    private string? stagingCleanupFile;
-    private string? stagingCleanupLogPath;
-    private long stagingCleanupLogOffset;
-    private DateTime stagingCleanupDeadline;
+    private System.Windows.Forms.Timer? monitorTimer;
+    private string? monitorCleanupFile;
+    private string? monitorActiveUrlPath;
+    private PatchEntry? monitorNextPatch;
+    private bool monitorNextNotified;
+    private bool monitorCleanupDone;
+    private bool monitorCleanupPending;
+    private string? monitorActiveGame;
+    private string? monitorActiveFromTo;
+    private string? monitorLogPath;
+    private long monitorLogOffset;
+    private DateTime monitorDeadline;
     private static HttpClient CreateHttpClient(bool useProxy)
     {
         var handler = new SocketsHttpHandler
@@ -97,7 +110,11 @@ public partial class Form1 : Form
                 }
             }));
         };
-        FormClosed += (_, _) => StopStagingCleanup();
+        FormClosed += (_, _) =>
+        {
+            StopMonitor();
+            probeCts?.Cancel();
+        };
     }
 
     private void BuildUi()
@@ -170,6 +187,7 @@ public partial class Form1 : Form
         StyleButton(logsBrowse, false);
         logsBrowse.Click += (_, _) =>
         {
+            if (downloadCts is not null || probeCts is not null) return;
             using var dialog = new FolderBrowserDialog { SelectedPath = Directory.Exists(logsBox.Text) ? logsBox.Text : Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData) };
             if (dialog.ShowDialog(this) == DialogResult.OK)
             {
@@ -195,12 +213,13 @@ public partial class Form1 : Form
 
         var details = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 2, BackColor = C_Bg };
         details.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        details.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 360));
+        details.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 320));
         details.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
         details.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
         version.Text = "版本：等待读取日志";
         version.ForeColor = C_Muted;
         version.Dock = DockStyle.Fill;
+        version.AutoEllipsis = true;
         version.TextAlign = ContentAlignment.MiddleLeft;
         details.Controls.Add(version, 0, 0);
         proxyLabel.Text = "代理：检测中…";
@@ -219,6 +238,7 @@ public partial class Form1 : Form
         StyleButton(browse, false);
         browse.Click += (_, _) =>
         {
+            if (downloadCts is not null) return;
             using var dialog = new FolderBrowserDialog { SelectedPath = Directory.Exists(outputBox.Text) ? outputBox.Text : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) };
             if (dialog.ShowDialog(this) == DialogResult.OK) outputBox.Text = dialog.SelectedPath;
         };
@@ -314,7 +334,19 @@ public partial class Form1 : Form
         var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.LeftToRight, BackColor = C_Bg };
         testButton.Text = "测速所选节点";
         testButton.Width = 130;
-        testButton.Click += async (_, _) => await ProbeNodesAsync();
+        testButton.Click += async (_, _) =>
+        {
+            if (probeCts is not null)
+            {
+                testButton.Enabled = false;
+                testButton.Text = "正在中断…";
+                probeCts.Cancel();
+            }
+            else
+            {
+                await ProbeNodesAsync();
+            }
+        };
         StyleButton(testButton, false);
         actions.Controls.Add(testButton);
         shardTestButton.Text = "小流量分片验证";
@@ -366,7 +398,7 @@ public partial class Form1 : Form
 
         var bottom = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, BackColor = C_Bg };
         bottom.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        bottom.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 220));
+        bottom.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 360));
         progress.Dock = DockStyle.Fill;
         progress.Minimum = 0;
         progress.Maximum = 1000;
@@ -428,7 +460,10 @@ public partial class Form1 : Form
             logCacheFileName = cacheMatches.Count > 0 ? cacheMatches[cacheMatches.Count - 1].Groups["n"].Value : null;
             // 优先取最后一条 "Multichannel download of …"（当前真正在下的那个补丁）；
             // 同一份更新里第二个小补丁只有 "The file … has a size" 行，会被误当“最后一条”，所以只在没有前者时才退回它。
-            var multiMatches = Regex.Matches(text,
+            // 仅在最后一次 "Starting launcher" 之后查找当前会话更新（无该标记则退回全文）。
+            var lastStart = text.LastIndexOf("Starting launcher", StringComparison.OrdinalIgnoreCase);
+            var activeText = lastStart >= 0 ? text[lastStart..] : text;
+            var multiMatches = Regex.Matches(activeText,
                 @"Multichannel download of\s+(?<path>/(?:eft|arena)/client/live/(?:updates|distribs)/[^\s]+)",
                 RegexOptions.IgnoreCase);
             Match? pathMatch = null;
@@ -438,7 +473,7 @@ public partial class Form1 : Form
             }
             if (pathMatch is null)
             {
-                var fileMatches = Regex.Matches(text,
+                var fileMatches = Regex.Matches(activeText,
                     @"The file\s+(?<path>/(?:eft|arena)/client/live/(?:updates|distribs)/[^\s]+)",
                     RegexOptions.IgnoreCase);
                 pathMatch = fileMatches.Cast<Match>().LastOrDefault(m => m.Groups["path"].Value.Contains(".update", StringComparison.OrdinalIgnoreCase));
@@ -446,9 +481,11 @@ public partial class Form1 : Form
             if (pathMatch is null) throw new InvalidDataException("最新日志里没有找到更新路径。请让启动器检查更新后点“重新读取”。");
 
             var path = pathMatch.Groups["path"].Value.TrimEnd('.', ',', ')');
-            var pathTime = TryGetLineTime(text, pathMatch.Index);
+            var pathTime = TryGetLineTime(activeText, pathMatch.Index);
             if (pathTime is not null && DateTime.Now - pathTime.Value > TimeSpan.FromDays(1))
             {
+                patchQueue.Clear();
+                activePatchIndex = 0;
                 urlBox.Text = string.Empty;
                 gameBadge.Text = "当前目标：未识别";
                 gameBadge.ForeColor = C_Gold;
@@ -467,8 +504,10 @@ public partial class Form1 : Form
                 }
                 return;
             }
-            var sectionStart = text.LastIndexOf("Starting launcher", pathMatch.Index, StringComparison.OrdinalIgnoreCase);
-            var updateSection = sectionStart >= 0 ? text[sectionStart..] : text;
+            var updateSection = activeText;
+            var targetMatch = Regex.Matches(updateSection, @"Found updates from version\s+[0-9.]+\s+to\s+(?<to>[0-9.]+)", RegexOptions.IgnoreCase)
+                .Cast<Match>().LastOrDefault();
+            var advertisedTarget = targetMatch?.Groups["to"].Value;
             var hostMatches = Regex.Matches(updateSection,
                 @"(?:Channel\s+(?:\[SPARE\])?|Failed to get the file size for\s+)(?<host>[A-Za-z0-9.-]+\.eft-store\.com)",
                 RegexOptions.IgnoreCase);
@@ -478,17 +517,18 @@ public partial class Form1 : Form
             var allLogHosts = Regex.Matches(text, @"[A-Za-z0-9.-]+\.eft-store\.com", RegexOptions.IgnoreCase)
                 .Cast<Match>().Select(m => m.Value.ToLowerInvariant()).Distinct().ToList();
             var knownHosts = CdnRegistry.Merge(allLogHosts.Concat(hosts));
-            var mainHost = hosts[0];
-            urlBox.Text = $"https://{mainHost}{path}";
-            var versionMatch = Regex.Match(path, @"/(?:updates|distribs)/(?<from>[0-9.]+)-(?<to>[0-9.]+)_");
-            var gameMatch = Regex.Match(path, @"^/(?<game>eft|arena)/");
-            var gameName = gameMatch.Success && gameMatch.Groups["game"].Value.Equals("arena", StringComparison.OrdinalIgnoreCase) ? "EFT: Arena" : "EFT";
-            gameBadge.Text = $"当前目标：{gameName}";
-            gameBadge.ForeColor = gameName == "EFT: Arena" ? Color.FromArgb(120, 205, 235) : C_Gold;
-            Text = $"Tarkov Update Helper — {gameName}";
-            version.Text = versionMatch.Success
-                ? $"版本：{versionMatch.Groups["from"].Value} → {versionMatch.Groups["to"].Value}（{gameName}）    来源：{Path.GetFileName(latest.FullName)}"
-                : $"更新资源：{Path.GetFileName(latest.FullName)}";
+            primaryHost = hosts[0];
+            lastLogFileName = Path.GetFileName(latest.FullName);
+            patchQueue.Clear();
+            activePatchIndex = 0;
+            patchQueue.AddRange(BuildPatchChain(updateSection, path, advertisedTarget));
+            if (patchQueue.Count == 0)
+            {
+                var gm = Regex.Match(path, @"^/(?<game>eft|arena)/", RegexOptions.IgnoreCase);
+                var g = gm.Success ? gm.Groups["game"].Value.ToLowerInvariant() : "eft";
+                patchQueue.Add(new PatchEntry(path, g, "", "", Path.GetFileName(path)));
+            }
+            ApplyActivePatchUi();
 
             nodesGrid.Rows.Clear();
             foreach (var host in knownHosts)
@@ -496,7 +536,8 @@ public partial class Form1 : Form
                 nodesGrid.Rows.Add(true, host, "未测试");
             }
             SyncHeaderCheck();
-            status.Text = $"已读取 {hosts.Count} 个节点 · 累计记录 {knownHosts.Count} 个";
+            var chainNote = patchQueue.Count > 1 ? $" · 检测到 {patchQueue.Count} 段串联补丁" : "";
+            status.Text = $"已读取 {hosts.Count} 个节点 · 累计记录 {knownHosts.Count} 个{chainNote}";
             UpdateProxyStatus();
             UpdateDownloadButton();
         }
@@ -504,6 +545,96 @@ public partial class Form1 : Form
         {
             status.Text = "读取失败";
             MessageBox.Show(this, ex.Message, "读取启动器日志", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+    }
+
+    private static PatchEntry? ParsePatchEntry(string rawPath)
+    {
+        var clean = rawPath.TrimEnd('.', ',', ')');
+        if (!clean.Contains(".update", StringComparison.OrdinalIgnoreCase)) return null;
+        var gm = Regex.Match(clean, @"^/(?<game>eft|arena)/client/live/updates/(?<from>[0-9.]+)-(?<to>[0-9.]+)_", RegexOptions.IgnoreCase);
+        if (!gm.Success) return null;
+        return new PatchEntry(
+            clean,
+            gm.Groups["game"].Value.ToLowerInvariant(),
+            gm.Groups["from"].Value,
+            gm.Groups["to"].Value,
+            Path.GetFileName(clean));
+    }
+
+    internal static List<PatchEntry> BuildPatchChain(string updateSection, string activeUrlPath, string? targetVersion = null)
+    {
+        var active = ParsePatchEntry(activeUrlPath);
+        if (active is null) return new List<PatchEntry>();
+
+        // 仅在当前启动器会话、同游戏、updates/ 下收集候选补丁，按精确 URL 路径去重。
+        var candidates = new Dictionary<string, PatchEntry>(StringComparer.OrdinalIgnoreCase)
+        {
+            [active.UrlPath] = active
+        };
+        var allMatches = Regex.Matches(updateSection,
+            @"/(?:eft|arena)/client/live/updates/[0-9.]+-[0-9.]+_[^\s""'()]+\.update",
+            RegexOptions.IgnoreCase);
+        foreach (Match m in allMatches)
+        {
+            var entry = ParsePatchEntry(m.Value);
+            if (entry is null) continue;
+            if (!string.Equals(entry.Game, active.Game, StringComparison.OrdinalIgnoreCase)) continue;
+            candidates.TryAdd(entry.UrlPath, entry);
+        }
+
+        // 从当前补丁的 ToVersion 向后串联；到达启动器声明的目标版本即停，或存在歧义分叉时停止而不猜测。
+        var chain = new List<PatchEntry> { active };
+        var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { active.UrlPath };
+        var current = active;
+        while (true)
+        {
+            if (!string.IsNullOrEmpty(targetVersion) &&
+                string.Equals(current.ToVersion, targetVersion, StringComparison.OrdinalIgnoreCase))
+                break;
+            var nexts = candidates.Values
+                .Where(c => !visited.Contains(c.UrlPath)
+                    && string.Equals(c.FromVersion, current.ToVersion, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            if (nexts.Count != 1) break;
+            current = nexts[0];
+            chain.Add(current);
+            visited.Add(current.UrlPath);
+        }
+        return chain;
+    }
+
+    private PatchEntry? CurrentPatch() =>
+        activePatchIndex >= 0 && activePatchIndex < patchQueue.Count ? patchQueue[activePatchIndex] : null;
+
+    private PatchEntry? NextPatch() =>
+        activePatchIndex >= 0 && activePatchIndex + 1 < patchQueue.Count ? patchQueue[activePatchIndex + 1] : null;
+
+    private void ApplyActivePatchUi()
+    {
+        var cur = CurrentPatch();
+        if (cur is null || string.IsNullOrEmpty(primaryHost)) return;
+        urlBox.Text = $"https://{primaryHost}{cur.UrlPath}";
+        var gameName = string.Equals(cur.Game, "arena", StringComparison.OrdinalIgnoreCase) ? "EFT: Arena" : "EFT";
+        gameBadge.Text = $"当前目标：{gameName}";
+        gameBadge.ForeColor = gameName == "EFT: Arena" ? Color.FromArgb(120, 205, 235) : C_Gold;
+        Text = $"Tarkov Update Helper — {gameName}";
+        var src = string.IsNullOrEmpty(lastLogFileName) ? "" : $"    来源：{lastLogFileName}";
+        if (patchQueue.Count > 1)
+        {
+            var last = patchQueue[^1];
+            var curRange = cur.FromVersion.Length > 0 ? $"{cur.FromVersion} → {cur.ToVersion}" : cur.FileName;
+            var totalEnd = last.ToVersion.Length > 0 ? $" · 总至 {last.ToVersion}" : "";
+            var logName = string.IsNullOrEmpty(lastLogFileName) ? "" : $"  ·  {lastLogFileName}";
+            version.Text = $"第 {activePatchIndex + 1}/{patchQueue.Count} 段：{curRange}（{gameName}{totalEnd}）{logName}";
+        }
+        else if (cur.FromVersion.Length > 0)
+        {
+            version.Text = $"版本：{cur.FromVersion} → {cur.ToVersion}（{gameName}）{src}";
+        }
+        else
+        {
+            version.Text = $"更新资源：{lastLogFileName}";
         }
     }
 
@@ -535,23 +666,38 @@ public partial class Form1 : Form
 
     private async Task ProbeNodesAsync()
     {
-        if (downloadCts is not null) return;
+        if (downloadCts is not null || probeCts is not null) return;
         if (!Uri.TryCreate(urlBox.Text, UriKind.Absolute, out var baseUri)) return;
         using var http = CreateHttpClient(UseSystemProxy());
         var hosts = SelectedHosts();
         if (hosts.Count == 0) hosts = AllHosts();
         if (hosts.Count == 0) { status.Text = "请勾选要测速的节点"; return; }
         var conns = Math.Clamp((int)concurrencyNum.Value, 1, 16);
-        testButton.Enabled = false;
-        status.Text = $"正在测试下载速度（每节点 {conns} 连接 × 5 秒，含 2 秒预热）…";
+        probeCts = new CancellationTokenSource();
+        var stopToken = probeCts.Token;
+        var completedCount = 0;
+        var interrupted = false;
+        testButton.Text = "暂停测速";
+        testButton.Enabled = true;
+        downloadButton.Enabled = false;
+        shardTestButton.Enabled = false;
+        scanButton.Enabled = false;
+        status.Text = $"正在测试下载速度（0/{hosts.Count}，每节点 {conns} 连接 × 5 秒，含 2 秒预热）…";
         hostSpeedMbps.Clear();
         try
         {
-            foreach (var host in hosts)
+            for (var i = 0; i < hosts.Count; i++)
             {
+                var host = hosts[i];
+                if (stopToken.IsCancellationRequested)
+                {
+                    interrupted = true;
+                    break;
+                }
                 var row = FindNodeRow(host);
                 if (row is null) continue;
                 row.Cells["Probe"].Value = "测速中…";
+                status.Text = $"正在测速 {i + 1}/{hosts.Count}：{host}…";
                 try
                 {
                     var uri = new UriBuilder(baseUri) { Host = host }.Uri;
@@ -563,7 +709,7 @@ public partial class Form1 : Form
                     int next = -1;
                     string? denied = null;
                     using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
-                    using var window = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
+                    using var window = CancellationTokenSource.CreateLinkedTokenSource(cts.Token, stopToken);
                     var sw = System.Diagnostics.Stopwatch.StartNew();
                     window.CancelAfter(windowMs);
                     var tasks = Enumerable.Range(0, conns).Select(async _ =>
@@ -599,17 +745,34 @@ public partial class Form1 : Form
                     }).ToArray();
                     await Task.WhenAll(tasks);
                     sw.Stop();
-                    if (denied is not null) { row.Cells["Probe"].Value = denied; continue; }
+                    if (stopToken.IsCancellationRequested)
+                    {
+                        row.Cells["Probe"].Value = "已中断";
+                        interrupted = true;
+                        break;
+                    }
+                    if (denied is not null) { row.Cells["Probe"].Value = denied; completedCount++; continue; }
                     if (received == 0) throw new IOException("没有收到数据");
                     var measuredSeconds = Math.Max(0.5, sw.Elapsed.TotalSeconds - warmupMs / 1000d);
                     var mbps = received / 1048576d / measuredSeconds;
                     hostSpeedMbps[host] = mbps;
                     row.Cells["Probe"].Value = $"{mbps:N1} MB/s · {conns} 连接 · {FormatBytes(totalBytes)}";
+                    completedCount++;
                 }
-                catch (OperationCanceledException) { row.Cells["Probe"].Value = "测速超时"; }
-                catch (Exception ex) { row.Cells["Probe"].Value = $"失败 · {ex.GetBaseException().Message}"; }
+                catch (OperationCanceledException) when (stopToken.IsCancellationRequested)
+                {
+                    row.Cells["Probe"].Value = "已中断";
+                    interrupted = true;
+                    break;
+                }
+                catch (OperationCanceledException) { row.Cells["Probe"].Value = "测速超时"; completedCount++; }
+                catch (Exception ex) { row.Cells["Probe"].Value = $"失败 · {ex.GetBaseException().Message}"; completedCount++; }
             }
-            if (autoBestCheck.Checked && hostSpeedMbps.Count > 0)
+            if (interrupted || stopToken.IsCancellationRequested)
+            {
+                status.Text = $"测速已中断（已完成 {completedCount}/{hosts.Count}）";
+            }
+            else if (autoBestCheck.Checked && hostSpeedMbps.Count > 0)
             {
                 var best = hostSpeedMbps.OrderByDescending(kv => kv.Value).First();
                 nodesGrid.EndEdit();
@@ -623,7 +786,16 @@ public partial class Form1 : Form
             else status.Text = "节点测速完成";
         }
         catch (Exception ex) { status.Text = "测速遇到错误"; MessageBox.Show(this, ex.Message); }
-        finally { testButton.Enabled = true; }
+        finally
+        {
+            probeCts?.Dispose();
+            probeCts = null;
+            testButton.Text = "测速所选节点";
+            testButton.Enabled = true;
+            downloadButton.Enabled = true;
+            shardTestButton.Enabled = true;
+            scanButton.Enabled = true;
+        }
     }
 
     private string proxyStatusText = "代理：检测中…";
@@ -690,13 +862,22 @@ public partial class Form1 : Form
 
     private async Task DownloadAsync(bool testOnly = false)
     {
-        if (downloadCts is not null) return;
-        if (!Uri.TryCreate(urlBox.Text, UriKind.Absolute, out var baseUri)) { status.Text = "没有可用的更新 URL"; return; }
+        if (downloadCts is not null || probeCts is not null) return;
+        if (!Uri.TryCreate(urlBox.Text, UriKind.Absolute, out var currentUri)) { status.Text = "没有可用的更新 URL"; return; }
         using var http = CreateHttpClient(UseSystemProxy());
         var hosts = SelectedHosts();
         if (hosts.Count == 0) { status.Text = "请先勾选 CDN 节点"; return; }
         var folder = outputBox.Text.Trim();
         if (string.IsNullOrWhiteSpace(folder)) { status.Text = "请指定暂存目录"; return; }
+
+        // 冻结本次下载队列、暂存目录、并发数与留块数，防止运行期间被改写。
+        var frozenQueue = testOnly
+            ? new List<Uri> { currentUri }
+            : (patchQueue.Count > activePatchIndex
+                ? patchQueue.Skip(activePatchIndex).Select(p => new UriBuilder(currentUri) { Path = p.UrlPath }.Uri).ToList()
+                : new List<Uri> { currentUri });
+        var frozenConcurrency = Math.Clamp((int)concurrencyNum.Value, 1, 64);
+        var frozenLeave = (int)leaveChunksNum.Value;
 
         cancelRequested = false;
         downloadCts = new CancellationTokenSource();
@@ -705,228 +886,266 @@ public partial class Form1 : Form
         cancelButton.Visible = true;
         shardTestButton.Enabled = false;
         testButton.Enabled = false;
+        cacheButton.Enabled = false;
+        scanButton.Enabled = false;
+        outputBox.Enabled = false;
+        leaveChunksNum.Enabled = false;
         progress.Value = 0;
         int progressOn = 0;
         try
         {
             Directory.CreateDirectory(folder);
-            var fileName = Path.GetFileName(baseUri.AbsolutePath);
-            var finalPath = Path.Combine(folder, fileName);
-            var partialPath = testOnly
-                ? Path.Combine(folder, $".tarkov-range-test-{Guid.NewGuid():N}.partial")
-                : finalPath + ".partial";
-            if (testOnly) testPartialPath = partialPath;
-            long? totalLength = null;
-            var usableHosts = new List<string>();
-            progressOn = 1;
-            status.Text = "正在探测节点…";
-            foreach (var host in hosts)
-            {
-                try
-                {
-                    var probeUri = new UriBuilder(baseUri) { Host = host }.Uri;
-                    using var probeReq = new HttpRequestMessage(HttpMethod.Get, probeUri);
-                    probeReq.Headers.Range = new RangeHeaderValue(0, 0);
-                    using var probeTimeout = CancellationTokenSource.CreateLinkedTokenSource(downloadCts.Token);
-                    probeTimeout.CancelAfter(TimeSpan.FromSeconds(20));
-                    using var probeRes = await http.SendAsync(probeReq, HttpCompletionOption.ResponseHeadersRead, probeTimeout.Token);
-                    if (probeRes.StatusCode != HttpStatusCode.PartialContent || probeRes.Content.Headers.ContentRange?.Length is not long length) continue;
-                    if (totalLength is not null && totalLength != length) continue;
-                    totalLength = length;
-                    usableHosts.Add(host);
-                }
-                catch (OperationCanceledException) when (downloadCts.IsCancellationRequested) { throw; }
-                catch { /* 该节点超时或失败，换下一个 */ }
-            }
-            if (usableHosts.Count == 0 || totalLength is null) throw new IOException("所选节点都没有返回有效的分段响应。");
-            var total = totalLength.Value;
-            const int chunkSize = 4 * 1024 * 1024;
-            const int copyBufferSize = 256 * 1024;
-            const long launcherChunk = 5242880;
-            var launcherChunks = (total + launcherChunk - 1) / launcherChunk;
-            var leaveCount = testOnly ? 0 : Math.Clamp((int)leaveChunksNum.Value, 1, (int)Math.Max(1, launcherChunks - 1));
-            // 小流量验证只下前 3 个 4 MiB 分块（最多 12 MiB），不要把整包拉下来。
-            var downloadEnd = testOnly
-                ? Math.Min(total, 3L * chunkSize)
-                : Math.Min(total, (launcherChunks - leaveCount) * launcherChunk);
-            var chunkCount = (int)((downloadEnd + chunkSize - 1) / chunkSize);
-            var transferLength = downloadEnd;
-            var fileLength = testOnly ? downloadEnd : total;
+            var summaryLines = new List<string>();
+            var reusedCount = 0;
+            var downloadedCount = 0;
 
-            var doneSet = new HashSet<int>();
-            var resume = false;
-            if (!testOnly && File.Exists(partialPath) && new FileInfo(partialPath).Length == total)
+            for (var qIdx = 0; qIdx < frozenQueue.Count; qIdx++)
             {
-                var st = DownloadState.Load(partialPath);
-                if (st is not null && st.Total == total && st.End == downloadEnd && st.ChunkSize == chunkSize)
-                {
-                    resume = true;
-                    doneSet = st.Done;
-                }
-            }
-            long resumeDoneBytes = 0;
-            if (resume)
-            {
-                foreach (var i in doneSet)
-                {
-                    if (i < 0 || i >= chunkCount) continue;
-                    resumeDoneBytes += Math.Min(chunkSize, downloadEnd - (long)i * chunkSize);
-                }
-            }
-            await using (var fs = new FileStream(partialPath, resume ? FileMode.Open : FileMode.Create, FileAccess.Write, FileShare.ReadWrite, 1, FileOptions.Asynchronous | FileOptions.RandomAccess))
-                fs.SetLength(fileLength);
-            if (!testOnly && !resume) DownloadState.Reset(partialPath, total, downloadEnd, chunkSize);
+                var itemUri = frozenQueue[qIdx];
+                var itemPrefix = frozenQueue.Count > 1 ? $"[{qIdx + 1}/{frozenQueue.Count}] " : "";
+                var fileName = Path.GetFileName(itemUri.AbsolutePath);
+                var finalPath = Path.Combine(folder, fileName);
+                var partialPath = testOnly
+                    ? Path.Combine(folder, $".tarkov-range-test-{Guid.NewGuid():N}.partial")
+                    : finalPath + ".partial";
+                if (testOnly) testPartialPath = partialPath;
 
-            long completed = resumeDoneBytes;
-            var pending = new ConcurrentQueue<int>();
-            for (var i = 0; i < chunkCount; i++)
-                if (!doneSet.Contains(i)) pending.Enqueue(i);
-            var failures = new ConcurrentQueue<string>();
-            var sw = System.Diagnostics.Stopwatch.StartNew();
-            var readIdle = TimeSpan.FromSeconds(30);
-            long lastUiMs = 0;
-            int retrying = 0;
-            void UpdateUi()
-            {
-                if (Volatile.Read(ref progressOn) == 0) return;
-                var ms = sw.ElapsedMilliseconds;
-                var prev = Interlocked.Read(ref lastUiMs);
-                if (ms - prev < 200) return;
-                if (Interlocked.CompareExchange(ref lastUiMs, ms, prev) != prev) return;
-                var done = Interlocked.Read(ref completed);
-                var seconds = Math.Max(0.001, sw.Elapsed.TotalSeconds);
-                var speed = Math.Max(0, done - resumeDoneBytes) / 1048576d / seconds;
-                var eta = speed > 0.05 ? TimeSpan.FromSeconds(Math.Max(0, transferLength - done) / 1048576d / speed) : TimeSpan.Zero;
-                var retryNote = Volatile.Read(ref retrying) > 0 ? " · 连接中断，自动重试中…" : "";
-                try
+                long? totalLength = null;
+                var usableHosts = new List<string>();
+                progressOn = 1;
+                status.Text = $"{itemPrefix}正在探测节点…";
+                foreach (var host in hosts)
                 {
-                    BeginInvoke(() =>
+                    try
                     {
-                        if (Volatile.Read(ref progressOn) == 0) return;
-                        progress.Value = (int)Math.Clamp(done * 1000 / transferLength, 0, 1000);
-                        status.Text = $"{done / 1048576d:N0} / {transferLength / 1048576d:N0} MiB · {speed:N1} MB/s · 剩余 {eta:hh\\:mm\\:ss}{retryNote}";
-                    });
+                        var probeUri = new UriBuilder(itemUri) { Host = host }.Uri;
+                        using var probeReq = new HttpRequestMessage(HttpMethod.Get, probeUri);
+                        probeReq.Headers.Range = new RangeHeaderValue(0, 0);
+                        using var probeTimeout = CancellationTokenSource.CreateLinkedTokenSource(downloadCts.Token);
+                        probeTimeout.CancelAfter(TimeSpan.FromSeconds(20));
+                        using var probeRes = await http.SendAsync(probeReq, HttpCompletionOption.ResponseHeadersRead, probeTimeout.Token);
+                        if (probeRes.StatusCode != HttpStatusCode.PartialContent || probeRes.Content.Headers.ContentRange?.Length is not long length) continue;
+                        if (totalLength is not null && totalLength != length) continue;
+                        totalLength = length;
+                        usableHosts.Add(host);
+                    }
+                    catch (OperationCanceledException) when (downloadCts.IsCancellationRequested) { throw; }
+                    catch { /* 该节点超时或失败，换下一个 */ }
                 }
-                catch (InvalidOperationException) { }
-            }
-            var concurrency = Math.Clamp((int)concurrencyNum.Value, 1, 64);
-            var workerCount = Math.Min(concurrency, pending.Count);
-            var workers = Enumerable.Range(0, workerCount).Select(async _ =>
-            {
-                var buffer = ArrayPool<byte>.Shared.Rent(copyBufferSize);
-                var mem = buffer.AsMemory(0, copyBufferSize);
-                try
+                if (usableHosts.Count == 0 || totalLength is null) throw new IOException($"{itemPrefix}所选节点都没有返回有效的分段响应。");
+                var total = totalLength.Value;
+                const int chunkSize = 4 * 1024 * 1024;
+                const int copyBufferSize = 256 * 1024;
+                const long launcherChunk = 5242880;
+                var launcherChunks = (total + launcherChunk - 1) / launcherChunk;
+                var leaveCount = testOnly ? 0 : Math.Clamp(frozenLeave, 1, (int)Math.Max(1, launcherChunks - 1));
+                // 小流量验证只下前 3 个 4 MiB 分块（最多 12 MiB），不要把整包拉下来。
+                var downloadEnd = testOnly
+                    ? Math.Min(total, 3L * chunkSize)
+                    : Math.Min(total, (launcherChunks - leaveCount) * launcherChunk);
+
+                // 仅当 .update.meta 与当前补丁路径、总长度、已下载范围及留块数全部匹配时才安全复用。
+                if (!testOnly && StagedPatchMetaStore.CanReuse(finalPath, itemUri.AbsolutePath, total, downloadEnd, leaveCount))
                 {
-                    while (true)
+                    Volatile.Write(ref progressOn, 0);
+                    reusedCount++;
+                    summaryLines.Add($"• {fileName}（复用已有暂存，留 {leaveCount} 块）");
+                    status.Text = $"{itemPrefix}已复用暂存：{fileName}";
+                    continue;
+                }
+
+                var chunkCount = (int)((downloadEnd + chunkSize - 1) / chunkSize);
+                var transferLength = downloadEnd;
+                var fileLength = testOnly ? downloadEnd : total;
+
+                var doneSet = new HashSet<int>();
+                var resume = false;
+                if (!testOnly && File.Exists(partialPath) && new FileInfo(partialPath).Length == total)
+                {
+                    var st = DownloadState.Load(partialPath);
+                    // 仅当 .state 中记录的 UrlPath 与当前补丁完全一致时续传，防止同名不同补丁混用进度。
+                    var urlMatch = st?.UrlPath is not null && string.Equals(st.UrlPath, itemUri.AbsolutePath, StringComparison.OrdinalIgnoreCase);
+                    if (st is not null && urlMatch && st.Total == total && st.End == downloadEnd && st.ChunkSize == chunkSize)
                     {
-                        downloadCts.Token.ThrowIfCancellationRequested();
-                        if (!pending.TryDequeue(out var index)) break;
-                        var start = (long)index * chunkSize;
-                        var end = Math.Min(downloadEnd - 1, start + chunkSize - 1);
-                        var expected = end - start + 1;
-                        var ok = false;
-                        var hostOffset = index % usableHosts.Count;
-                        var attempt = 0;
-                        var retryWaitMs = 0;
-                        while (!ok)
-                        {
-                            downloadCts.Token.ThrowIfCancellationRequested();
-                            for (var hostTry = 0; hostTry < usableHosts.Count && !ok; hostTry++)
-                            {
-                                var host = usableHosts[(hostOffset + attempt + hostTry) % usableHosts.Count];
-                                long written = 0;
-                                try
-                                {
-                                    var uri = new UriBuilder(baseUri) { Host = host }.Uri;
-                                    using var req = new HttpRequestMessage(HttpMethod.Get, uri);
-                                    req.Headers.Range = new RangeHeaderValue(start, end);
-                                    using var chunkTimeout = CancellationTokenSource.CreateLinkedTokenSource(downloadCts.Token);
-                                    chunkTimeout.CancelAfter(TimeSpan.FromMinutes(10));
-                                    using var res = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, chunkTimeout.Token);
-                                    if (res.StatusCode != HttpStatusCode.PartialContent) throw new IOException($"HTTP {(int)res.StatusCode}");
-                                    await using var stream = await res.Content.ReadAsStreamAsync(chunkTimeout.Token);
-                                    await using var write = new FileStream(partialPath, FileMode.Open, FileAccess.Write, FileShare.ReadWrite, 1, FileOptions.Asynchronous | FileOptions.RandomAccess);
-                                    write.Position = start;
-                                    while (true)
-                                    {
-                                        var read = await ReadWithIdleTimeoutAsync(stream, mem, readIdle, chunkTimeout.Token);
-                                        if (read <= 0) break;
-                                        await write.WriteAsync(mem[..read], chunkTimeout.Token);
-                                        written += read;
-                                        Interlocked.Add(ref completed, read);
-                                        UpdateUi();
-                                    }
-                                    if (written != expected) throw new IOException($"分段长度不符：{written}");
-                                    if (!testOnly) DownloadState.AppendChunk(partialPath, index);
-                                    ok = true;
-                                }
-                                catch (OperationCanceledException) when (downloadCts.IsCancellationRequested)
-                                {
-                                    if (written > 0) Interlocked.Add(ref completed, -written);
-                                    throw;
-                                }
-                                catch (Exception ex)
-                                {
-                                    if (written > 0) Interlocked.Add(ref completed, -written);
-                                    failures.Enqueue($"{host}: {ex.GetBaseException().Message}");
-                                }
-                            }
-                            if (ok) break;
-                            attempt++;
-                            var delayMs = (int)Math.Min(15000, 1000 * Math.Pow(2, Math.Min(attempt, 4)));
-                            retryWaitMs += delayMs;
-                            if (retryWaitMs > RetryMaxWaitMs)
-                                throw new IOException($"第 {index + 1}/{chunkCount} 段重试超过 {(RetryMaxWaitMs >= 60000 ? $"{RetryMaxWaitMs / 60000} 分钟" : $"{RetryMaxWaitMs / 1000} 秒")}仍失败（{failures.LastOrDefault()}）。已下载进度已保留，可点「继续下载」重试。");
-                            Interlocked.Increment(ref retrying);
-                            UpdateUi();
-                            try { await Task.Delay(delayMs, downloadCts.Token); }
-                            catch (OperationCanceledException) { Interlocked.Decrement(ref retrying); throw; }
-                            Interlocked.Decrement(ref retrying);
-                            UpdateUi();
-                        }
+                        resume = true;
+                        doneSet = st.Done;
                     }
                 }
-                finally { ArrayPool<byte>.Shared.Return(buffer); }
-            }).ToArray();
-            try
-            {
-                await Task.WhenAll(workers);
-            }
-            catch (OperationCanceledException)
-            {
+                long resumeDoneBytes = 0;
+                if (resume)
+                {
+                    foreach (var i in doneSet)
+                    {
+                        if (i < 0 || i >= chunkCount) continue;
+                        resumeDoneBytes += Math.Min(chunkSize, downloadEnd - (long)i * chunkSize);
+                    }
+                }
+                await using (var fs = new FileStream(partialPath, resume ? FileMode.Open : FileMode.Create, FileAccess.Write, FileShare.ReadWrite, 1, FileOptions.Asynchronous | FileOptions.RandomAccess))
+                    fs.SetLength(fileLength);
+                if (!testOnly && !resume) DownloadState.Reset(partialPath, total, downloadEnd, chunkSize, itemUri.AbsolutePath);
+
+                long completed = resumeDoneBytes;
+                var pending = new ConcurrentQueue<int>();
+                for (var i = 0; i < chunkCount; i++)
+                    if (!doneSet.Contains(i)) pending.Enqueue(i);
+                var failures = new ConcurrentQueue<string>();
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                var readIdle = TimeSpan.FromSeconds(30);
+                long lastUiMs = 0;
+                int retrying = 0;
+                void UpdateUi()
+                {
+                    if (Volatile.Read(ref progressOn) == 0) return;
+                    var ms = sw.ElapsedMilliseconds;
+                    var prev = Interlocked.Read(ref lastUiMs);
+                    if (ms - prev < 200) return;
+                    if (Interlocked.CompareExchange(ref lastUiMs, ms, prev) != prev) return;
+                    var done = Interlocked.Read(ref completed);
+                    var seconds = Math.Max(0.001, sw.Elapsed.TotalSeconds);
+                    var speed = Math.Max(0, done - resumeDoneBytes) / 1048576d / seconds;
+                    var eta = speed > 0.05 ? TimeSpan.FromSeconds(Math.Max(0, transferLength - done) / 1048576d / speed) : TimeSpan.Zero;
+                    var retryNote = Volatile.Read(ref retrying) > 0 ? " · 连接中断，自动重试中…" : "";
+                    try
+                    {
+                        BeginInvoke(() =>
+                        {
+                            if (Volatile.Read(ref progressOn) == 0) return;
+                            progress.Value = (int)Math.Clamp(done * 1000 / Math.Max(1, transferLength), 0, 1000);
+                            status.Text = $"{itemPrefix}{done / 1048576d:N0} / {transferLength / 1048576d:N0} MiB · {speed:N1} MB/s · 剩余 {eta:hh\\:mm\\:ss}{retryNote}";
+                        });
+                    }
+                    catch (InvalidOperationException) { }
+                }
+                var workerCount = Math.Min(frozenConcurrency, pending.Count);
+                var workers = Enumerable.Range(0, workerCount).Select(async _ =>
+                {
+                    var buffer = ArrayPool<byte>.Shared.Rent(copyBufferSize);
+                    var mem = buffer.AsMemory(0, copyBufferSize);
+                    try
+                    {
+                        while (true)
+                        {
+                            downloadCts.Token.ThrowIfCancellationRequested();
+                            if (!pending.TryDequeue(out var index)) break;
+                            var start = (long)index * chunkSize;
+                            var end = Math.Min(downloadEnd - 1, start + chunkSize - 1);
+                            var expected = end - start + 1;
+                            var ok = false;
+                            var hostOffset = index % usableHosts.Count;
+                            var attempt = 0;
+                            var retryWaitMs = 0;
+                            while (!ok)
+                            {
+                                downloadCts.Token.ThrowIfCancellationRequested();
+                                for (var hostTry = 0; hostTry < usableHosts.Count && !ok; hostTry++)
+                                {
+                                    var host = usableHosts[(hostOffset + attempt + hostTry) % usableHosts.Count];
+                                    long written = 0;
+                                    try
+                                    {
+                                        var uri = new UriBuilder(itemUri) { Host = host }.Uri;
+                                        using var req = new HttpRequestMessage(HttpMethod.Get, uri);
+                                        req.Headers.Range = new RangeHeaderValue(start, end);
+                                        using var chunkTimeout = CancellationTokenSource.CreateLinkedTokenSource(downloadCts.Token);
+                                        chunkTimeout.CancelAfter(TimeSpan.FromMinutes(10));
+                                        using var res = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, chunkTimeout.Token);
+                                        if (res.StatusCode != HttpStatusCode.PartialContent) throw new IOException($"HTTP {(int)res.StatusCode}");
+                                        await using var stream = await res.Content.ReadAsStreamAsync(chunkTimeout.Token);
+                                        await using var write = new FileStream(partialPath, FileMode.Open, FileAccess.Write, FileShare.ReadWrite, 1, FileOptions.Asynchronous | FileOptions.RandomAccess);
+                                        write.Position = start;
+                                        while (true)
+                                        {
+                                            var read = await ReadWithIdleTimeoutAsync(stream, mem, readIdle, chunkTimeout.Token);
+                                            if (read <= 0) break;
+                                            await write.WriteAsync(mem[..read], chunkTimeout.Token);
+                                            written += read;
+                                            Interlocked.Add(ref completed, read);
+                                            UpdateUi();
+                                        }
+                                        if (written != expected) throw new IOException($"分段长度不符：{written}");
+                                        if (!testOnly) DownloadState.AppendChunk(partialPath, index);
+                                        ok = true;
+                                    }
+                                    catch (OperationCanceledException) when (downloadCts.IsCancellationRequested)
+                                    {
+                                        if (written > 0) Interlocked.Add(ref completed, -written);
+                                        throw;
+                                    }
+                                    catch (Exception ex)
+                                    {
+                                        if (written > 0) Interlocked.Add(ref completed, -written);
+                                        failures.Enqueue($"{host}: {ex.GetBaseException().Message}");
+                                    }
+                                }
+                                if (ok) break;
+                                attempt++;
+                                var delayMs = (int)Math.Min(15000, 1000 * Math.Pow(2, Math.Min(attempt, 4)));
+                                retryWaitMs += delayMs;
+                                if (retryWaitMs > RetryMaxWaitMs)
+                                    throw new IOException($"{itemPrefix}第 {index + 1}/{chunkCount} 段重试超过 {(RetryMaxWaitMs >= 60000 ? $"{RetryMaxWaitMs / 60000} 分钟" : $"{RetryMaxWaitMs / 1000} 秒")}仍失败（{failures.LastOrDefault()}）。已下载进度已保留，可点「继续下载」重试。");
+                                Interlocked.Increment(ref retrying);
+                                UpdateUi();
+                                try { await Task.Delay(delayMs, downloadCts.Token); }
+                                catch (OperationCanceledException) { Interlocked.Decrement(ref retrying); throw; }
+                                Interlocked.Decrement(ref retrying);
+                                UpdateUi();
+                            }
+                        }
+                    }
+                    finally { ArrayPool<byte>.Shared.Return(buffer); }
+                }).ToArray();
+                try
+                {
+                    await Task.WhenAll(workers);
+                }
+                catch (OperationCanceledException)
+                {
+                    Volatile.Write(ref progressOn, 0);
+                    if (cancelRequested)
+                    {
+                        try { if (File.Exists(partialPath)) File.Delete(partialPath); } catch { }
+                        DownloadState.Delete(partialPath);
+                        status.Text = frozenQueue.Count > 1
+                            ? $"{itemPrefix}已取消（已完成段已保留）"
+                            : "已取消，已下载内容已删除";
+                    }
+                    else
+                    {
+                        status.Text = $"{itemPrefix}已暂停 · 已下 {Interlocked.Read(ref completed) / 1048576d:N0} / {transferLength / 1048576d:N0} MiB，点「继续下载」接着下";
+                    }
+                    return;
+                }
+                sw.Stop();
                 Volatile.Write(ref progressOn, 0);
-                if (cancelRequested)
+                progress.Value = 1000;
+                if (testOnly)
                 {
-                    try { if (File.Exists(partialPath)) File.Delete(partialPath); } catch { }
-                    DownloadState.Delete(partialPath);
-                    status.Text = "已取消，已下载内容已删除";
+                    var info = new FileInfo(partialPath);
+                    if (info.Length != transferLength) throw new IOException($"分片验证文件长度不符：{info.Length} / {transferLength}");
+                    using var stream = File.OpenRead(partialPath);
+                    var hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(stream));
+                    status.Text = $"分片验证通过 · {chunkCount} 段 · SHA-256 {hash[..12]}…";
+                    MessageBox.Show(this, $"分片下载验证通过。\n\n分片数：{chunkCount}\n字节数：{transferLength:N0}\nSHA-256：{hash}\n\n测试临时文件会自动清理。", "分片验证通过", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    return;
                 }
-                else
-                {
-                    status.Text = $"已暂停 · 已下 {Interlocked.Read(ref completed) / 1048576d:N0} / {transferLength / 1048576d:N0} MiB，点「继续下载」接着下";
-                }
-                return;
+                File.Move(partialPath, finalPath, true);
+                DownloadState.Delete(partialPath);
+                StagedPatchMetaStore.Save(finalPath, new StagedPatchMeta(itemUri.AbsolutePath, total, downloadEnd, leaveCount));
+                downloadedCount++;
+                summaryLines.Add($"• {fileName}（已完成预下载，留 {leaveCount} 块）");
             }
-            sw.Stop();
-            Volatile.Write(ref progressOn, 0);
-            progress.Value = 1000;
-            if (testOnly)
+
+            if (frozenQueue.Count == 1)
             {
-                var info = new FileInfo(partialPath);
-                if (info.Length != transferLength) throw new IOException($"分片验证文件长度不符：{info.Length} / {transferLength}");
-                using var stream = File.OpenRead(partialPath);
-                var hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(stream));
-                status.Text = $"分片验证通过 · {chunkCount} 段 · SHA-256 {hash[..12]}…";
-                MessageBox.Show(this, $"分片下载验证通过。\n\n分片数：{chunkCount}\n字节数：{transferLength:N0}\nSHA-256：{hash}\n\n测试临时文件会自动清理。", "分片验证通过", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                status.Text = reusedCount > 0 ? "已有匹配暂存，可直接写入缓存" : "下载完成，已保存到暂存目录";
+                var skipNote = frozenLeave > 0 ? $"\n\n已按设置跳过最后 {frozenLeave} 个启动器分块，留给启动器补下。" : "";
+                MessageBox.Show(this, $"已就绪：\n{Path.Combine(folder, Path.GetFileName(frozenQueue[0].AbsolutePath))}{skipNote}\n\n下一步：保持启动器处于暂停状态（不要关闭它），点击“写入启动器缓存”。", "完成", MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
             else
             {
-                File.Move(partialPath, finalPath, true);
-                DownloadState.Delete(partialPath);
-                lastDownloadedUpdate = finalPath;
-                status.Text = "下载完成，已保存到暂存目录";
-                var skipNote = leaveCount > 0 ? $"\n\n已按设置跳过最后 {leaveCount} 个启动器分块，留给启动器补下。" : "";
-                MessageBox.Show(this, $"下载完成：\n{finalPath}{skipNote}\n\n下一步：保持启动器处于暂停状态（不要关闭它），点击“写入启动器缓存”。", "完成", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                status.Text = $"队列就绪：{frozenQueue.Count} 段（新下 {downloadedCount}，复用 {reusedCount}）";
+                var body = string.Join("\n", summaryLines);
+                MessageBox.Show(this, $"已准备好 {frozenQueue.Count} 段串联补丁（新下载 {downloadedCount} 段，复用 {reusedCount} 段）：\n{body}\n\n下一步：\n1. 保持启动器处于当前段的暂停状态（不要关闭启动器），点击「写入启动器缓存」写入第 1 段；\n2. 回启动器点继续；工具会自动监听日志，当启动器进入下一段补丁时会弹窗提醒你暂停并一键切换写入。", "串联补丁预下载完成", MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
         }
         catch (OperationCanceledException) { Volatile.Write(ref progressOn, 0); status.Text = "已取消"; }
@@ -949,6 +1168,10 @@ public partial class Form1 : Form
             cancelButton.Visible = false;
             shardTestButton.Enabled = true;
             testButton.Enabled = true;
+            cacheButton.Enabled = true;
+            scanButton.Enabled = true;
+            outputBox.Enabled = true;
+            leaveChunksNum.Enabled = true;
             downloadButton.Enabled = true;
             UpdateDownloadButton();
         }
@@ -981,6 +1204,7 @@ public partial class Form1 : Form
             if (!File.Exists(partial)) return null;
             var st = DownloadState.Load(partial);
             if (st is null || new FileInfo(partial).Length != st.Total) return null;
+            if (st.UrlPath is null || !string.Equals(st.UrlPath, uri.AbsolutePath, StringComparison.OrdinalIgnoreCase)) return null;
             return (st.DoneBytes, st.End);
         }
         catch { return null; }
@@ -990,9 +1214,15 @@ public partial class Form1 : Form
     {
         if (downloadCts is not null) return;
         var info = TryGetResumeInfo();
-        downloadButton.Text = info is null
-            ? "加速下载到暂存区"
-            : $"继续下载（{info.Value.Done * 100 / Math.Max(1, info.Value.End)}%）";
+        if (info is not null)
+        {
+            downloadButton.Text = $"继续下载（{info.Value.Done * 100 / Math.Max(1, info.Value.End)}%）";
+            return;
+        }
+        var remaining = patchQueue.Count - activePatchIndex;
+        downloadButton.Text = remaining > 1
+            ? $"预下载队列（{remaining} 段）"
+            : "加速下载到暂存区";
     }
 
     private bool AllRowsChecked() =>
@@ -1081,17 +1311,18 @@ public partial class Form1 : Form
 
     private async Task WriteCacheAsync()
     {
-        var updatePath = lastDownloadedUpdate;
-        if (string.IsNullOrWhiteSpace(updatePath) && Uri.TryCreate(urlBox.Text, UriKind.Absolute, out var stagedUri))
+        if (downloadCts is not null || probeCts is not null) return;
+        if (!Uri.TryCreate(urlBox.Text, UriKind.Absolute, out var updateUri) || !Regex.IsMatch(updateUri.AbsolutePath, @"/updates/[0-9.]+-[0-9.]+_"))
         {
-            var stagedDir = outputBox.Text.Trim();
-            var staged = stagedDir.Length > 0 ? Path.Combine(stagedDir, Path.GetFileName(stagedUri.AbsolutePath)) : null;
-            if (staged is not null && File.Exists(staged)) updatePath = staged;
+            MessageBox.Show(this, "当前链接不是“旧版本-新版本.update”形式的更新补丁，无法套用缓存格式。", "写入启动器缓存", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
         }
+        var stagedDir = outputBox.Text.Trim();
+        var updatePath = stagedDir.Length > 0 ? Path.Combine(stagedDir, Path.GetFileName(updateUri.AbsolutePath)) : string.Empty;
         if (string.IsNullOrWhiteSpace(updatePath) || !File.Exists(updatePath))
         {
             status.Text = "没有已完成的更新文件";
-            MessageBox.Show(this, "请先完成一次完整下载（不是小流量验证），再写入启动器缓存。", "写入启动器缓存", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            MessageBox.Show(this, "未在暂存目录找到当前补丁对应的已完成 .update 文件。\n请先完成下载（不是小流量验证），再写入启动器缓存。", "写入启动器缓存", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
         if (string.IsNullOrWhiteSpace(launcherTempFolder) || !Directory.Exists(launcherTempFolder))
@@ -1099,14 +1330,14 @@ public partial class Form1 : Form
             MessageBox.Show(this, "没有从日志中读到启动器 Temp 目录，请先点“重新读取”。", "写入启动器缓存", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
-        if (!Uri.TryCreate(urlBox.Text, UriKind.Absolute, out var updateUri) || !Regex.IsMatch(updateUri.AbsolutePath, @"/updates/[0-9.]+-[0-9.]+_"))
-        {
-            MessageBox.Show(this, "当前链接不是“旧版本-新版本.update”形式的更新补丁，无法套用缓存格式。", "写入启动器缓存", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            return;
-        }
 
         cacheButton.Enabled = false;
         downloadButton.Enabled = false;
+        scanButton.Enabled = false;
+        testButton.Enabled = false;
+        shardTestButton.Enabled = false;
+        outputBox.Enabled = false;
+        leaveChunksNum.Enabled = false;
         try
         {
             // 正常流程是“启动器开着但已暂停”。如果现有 .mcd 2 秒内刚被启动器写过，说明它还在下载，先拦住，免得覆盖后被它继续改写。
@@ -1121,14 +1352,28 @@ public partial class Form1 : Form
                     return;
                 }
             }
-            status.Text = "正在写入缓存文件…";
             var leave = (int)leaveChunksNum.Value;
-            var result = await Task.Run(() => CacheWriter.Write(updatePath, launcherTempFolder, updateUri.AbsolutePath, leave, logCacheFileName));
-            lastDownloadedUpdate = updatePath;
-            status.Text = $"缓存文件已写入 · 已标记 {result.Marked}/{result.ChunkCount} 块，留 {result.Left} 块给启动器";
+            var metaError = StagedPatchMetaStore.ValidateForWrite(updatePath, updateUri.AbsolutePath, leave);
+            if (metaError is not null)
+            {
+                status.Text = "暂存与当前设置不匹配";
+                MessageBox.Show(this, metaError, "写入启动器缓存", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            status.Text = "正在写入缓存文件…";
+            var hint = activePatchIndex == 0 ? logCacheFileName : null;
+            var result = await Task.Run(() => CacheWriter.Write(updatePath, launcherTempFolder, updateUri.AbsolutePath, leave, hint));
+            var next = NextPatch();
+            // 弹窗前先挂上监听，避免用户在弹窗停留期间启动器已完成或进入下一段而漏掉日志偏移。
+            ArmMonitor(updatePath, updateUri.AbsolutePath, next);
+            status.Text = next is null
+                ? $"缓存已写入 · {result.Marked}/{result.ChunkCount} 块（留 {result.Left} 块）"
+                : $"已写第 {activePatchIndex + 1}/{patchQueue.Count} 段 · 等待后续补丁交接";
             var head = result.CreatedNew ? "启动器缓存已被清空，已按格式重新生成缓存文件" : "已生成缓存文件";
-            MessageBox.Show(this, $"{head}：\n{result.CachePath}\n\n已标记 {result.Marked}/{result.ChunkCount} 个分块；最后 {result.Left} 块留给启动器补下（位图全满时启动器会卡在等待中）。\n请保持启动器处于暂停状态（不要关闭它），在启动器里点继续/箭头。\n如果启动器没识别，可删除该缓存文件后重新开始更新。\n\n安装完成后（启动器日志出现 successfully installed / does not need update）会自动删除暂存的 .update。", "写入启动器缓存", MessageBoxButtons.OK, MessageBoxIcon.Information);
-            ArmStagingCleanup(updatePath);
+            var nextNote = next is null
+                ? "\n\n安装完成后（启动器日志出现 successfully installed / does not need update）会自动删除暂存的 .update。"
+                : $"\n\n检测到后续串联补丁：{next.FromVersion} → {next.ToVersion}\n本段完成并进入下一段时，工具会自动清理本段暂存并弹窗提醒你暂停启动器、写入下一段。";
+            MessageBox.Show(this, $"{head}：\n{result.CachePath}\n\n已标记 {result.Marked}/{result.ChunkCount} 个分块；最后 {result.Left} 块留给启动器补下（位图全满时启动器会卡在等待中）。\n请保持启动器处于暂停状态（不要关闭它），在启动器里点继续/箭头。\n如果启动器没识别，可删除该缓存文件后重新开始更新。{nextNote}", "写入启动器缓存", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
         catch (FileNotFoundException ex) when (ex.FileName is null)
         {
@@ -1144,89 +1389,273 @@ public partial class Form1 : Form
         {
             cacheButton.Enabled = true;
             downloadButton.Enabled = true;
+            scanButton.Enabled = true;
+            testButton.Enabled = true;
+            shardTestButton.Enabled = true;
+            outputBox.Enabled = true;
+            leaveChunksNum.Enabled = true;
         }
     }
 
-    // ---- 安装完成后自动清理暂存的 .update ----
-    // 写缓存成功后开始盯启动器日志：只扫「挂上之后追加」的内容，看到安装完成的标志就删掉暂存 .update。
-    private void ArmStagingCleanup(string updatePath)
+    // ---- 安装完成后自动清理 + 串联补丁逐段交接提醒 ----
+    // 清理状态与交接提醒状态分离：即使本段暂存已被删除，只要仍有后续补丁未交接，监听就会继续。
+    private void ArmMonitor(string updatePath, string activeUrlPath, PatchEntry? nextPatch)
     {
-        StopStagingCleanup();
-        stagingCleanupFile = updatePath;
-        stagingCleanupLogPath = null;
-        stagingCleanupLogOffset = 0;
-        stagingCleanupDeadline = DateTime.UtcNow.AddHours(2);
+        StopMonitor();
+        monitorCleanupFile = updatePath;
+        monitorActiveUrlPath = activeUrlPath;
+        var parsedActive = ParsePatchEntry(activeUrlPath);
+        monitorActiveGame = parsedActive?.Game;
+        monitorActiveFromTo = parsedActive is null ? null : $"{parsedActive.FromVersion}-{parsedActive.ToVersion}";
+        monitorNextPatch = nextPatch;
+        monitorNextNotified = false;
+        monitorCleanupDone = !File.Exists(updatePath);
+        monitorCleanupPending = false;
+        monitorDeadline = DateTime.UtcNow.AddHours(2);
+        monitorLogPath = null;
+        monitorLogOffset = 0;
+
+        // 立刻记录当前日志末尾偏移，避免错过挂上后前 3 秒内追加的记录。
+        try
+        {
+            var folder = logsBox.Text.Trim();
+            if (Directory.Exists(folder))
+            {
+                var latest = new DirectoryInfo(folder).GetFiles("BSG_Launcher_*.log")
+                    .OrderByDescending(x => x.LastWriteTimeUtc).FirstOrDefault();
+                if (latest is not null)
+                {
+                    monitorLogPath = latest.FullName;
+                    monitorLogOffset = latest.Length;
+                }
+            }
+        }
+        catch { }
+
+        if (monitorCleanupDone && monitorNextPatch is null) return;
+
         var timer = new System.Windows.Forms.Timer { Interval = 3000 };
-        timer.Tick += (_, _) => CheckStagingCleanup();
-        stagingCleanupTimer = timer;
+        timer.Tick += (_, _) => CheckMonitor();
+        monitorTimer = timer;
         timer.Start();
     }
 
-    private void StopStagingCleanup()
+    private void StopMonitor()
     {
-        if (stagingCleanupTimer is not null)
+        if (monitorTimer is not null)
         {
-            stagingCleanupTimer.Stop();
-            stagingCleanupTimer.Dispose();
-            stagingCleanupTimer = null;
+            monitorTimer.Stop();
+            monitorTimer.Dispose();
+            monitorTimer = null;
         }
-        stagingCleanupFile = null;
+        monitorCleanupFile = null;
+        monitorActiveUrlPath = null;
+        monitorActiveGame = null;
+        monitorActiveFromTo = null;
+        monitorNextPatch = null;
+        monitorNextNotified = false;
+        monitorCleanupDone = false;
+        monitorCleanupPending = false;
     }
 
-    private void CheckStagingCleanup()
+    private bool monitorBusy;
+
+    private void CheckMonitor()
     {
+        if (monitorBusy) return;
+        monitorBusy = true;
         try
         {
-            var file = stagingCleanupFile;
-            if (string.IsNullOrEmpty(file) || !File.Exists(file)) { StopStagingCleanup(); return; }
-            if (DateTime.UtcNow > stagingCleanupDeadline) { StopStagingCleanup(); return; }
-            var folder = logsBox.Text.Trim();
-            if (!Directory.Exists(folder)) return;
-            var latest = new DirectoryInfo(folder).GetFiles("BSG_Launcher_*.log")
-                .OrderByDescending(x => x.LastWriteTimeUtc).FirstOrDefault();
-            if (latest is null) return;
-            if (stagingCleanupLogPath is null)
+            if (DateTime.UtcNow > monitorDeadline) { StopMonitor(); return; }
+            if (!monitorCleanupDone && (string.IsNullOrEmpty(monitorCleanupFile) || !File.Exists(monitorCleanupFile)))
             {
-                // 第一次：从当前日志末尾开始，避免把以前留下的「安装成功」当成这一次
-                stagingCleanupLogPath = latest.FullName;
-                stagingCleanupLogOffset = latest.Length;
-                return;
+                monitorCleanupDone = true;
+                monitorCleanupPending = false;
             }
-            if (!string.Equals(stagingCleanupLogPath, latest.FullName, StringComparison.OrdinalIgnoreCase))
+
+            var appended = ReadNewLogText();
+            var next = monitorNextPatch;
+
+            var nextStartedInLog = next is not null && IsPatchDownloadStarted(appended, next.UrlPath);
+            // 仅把「本轮挂载之后」新写入或修改的下一段 .mcd 当作触发信号，避免陈旧缓存误报。
+            var nextCacheInTemp = false;
+            if (next is not null && !string.IsNullOrWhiteSpace(launcherTempFolder))
             {
-                // 换了日志文件（跨天）：新文件从头读
-                stagingCleanupLogPath = latest.FullName;
-                stagingCleanupLogOffset = 0;
+                var foundNextMcd = CacheWriter.FindCacheFile(launcherTempFolder, next.UrlPath);
+                if (foundNextMcd is not null)
+                {
+                    var armedAt = monitorDeadline.AddHours(-2);
+                    nextCacheInTemp = File.GetLastWriteTimeUtc(foundNextMcd) >= armedAt;
+                }
             }
-            if (latest.Length <= stagingCleanupLogOffset) return;
-            string text;
-            long newOffset;
-            using (var fs = new FileStream(latest.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
-            using (var sr = new StreamReader(fs, Encoding.UTF8))
+
+            // 1) 清理本段暂存（绝不碰下一段文件）。若之前已触发清理但文件被占用，monitorCleanupPending 会持续重试。
+            if (!monitorCleanupDone && !string.IsNullOrEmpty(monitorCleanupFile))
             {
-                fs.Seek(stagingCleanupLogOffset, SeekOrigin.Begin);
-                text = sr.ReadToEnd();
-                newOffset = fs.Length;
+                if (!monitorCleanupPending)
+                {
+                    var finished = IsInstallFinishedForPatch(appended, monitorActiveGame, monitorActiveFromTo, allowReadyToGame: next is null)
+                        || nextStartedInLog;
+                    if (finished) monitorCleanupPending = true;
+                }
+                if (monitorCleanupPending)
+                {
+                    try
+                    {
+                        File.Delete(monitorCleanupFile);
+                        var partial = monitorCleanupFile + ".partial";
+                        if (File.Exists(partial)) File.Delete(partial);
+                        DownloadState.Delete(partial);
+                        StagedPatchMetaStore.Delete(monitorCleanupFile);
+                        monitorCleanupDone = true;
+                        monitorCleanupPending = false;
+                        if (next is null) status.Text = "检测到安装完成，已自动清理暂存 .update";
+                    }
+                    catch (IOException) { /* 被占用：保持 monitorCleanupPending，下一 tick 重试 */ }
+                    catch (UnauthorizedAccessException) { /* 被占用：保持 monitorCleanupPending，下一 tick 重试 */ }
+                }
             }
-            stagingCleanupLogOffset = newOffset;
-            if (!IsInstallFinished(text)) return;
-            try
+
+            // 2) 后续补丁出现时仅提醒一次并切换 UI 到下一段（保留节点勾选与测速结果）。
+            if (next is not null && !monitorNextNotified && (nextStartedInLog || nextCacheInTemp))
             {
-                File.Delete(file);
-                var partial = file + ".partial";
-                if (File.Exists(partial)) File.Delete(partial);
-                DownloadState.Delete(partial);
+                monitorNextNotified = true;
+                if (activePatchIndex + 1 < patchQueue.Count &&
+                    string.Equals(patchQueue[activePatchIndex + 1].UrlPath, next.UrlPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    activePatchIndex++;
+                }
+                ApplyActivePatchUi();
+                UpdateDownloadButton();
+
+                var stagedDir = outputBox.Text.Trim();
+                var nextStagedPath = stagedDir.Length > 0 ? Path.Combine(stagedDir, next.FileName) : "";
+                var hasNextStaged = nextStagedPath.Length > 0 && File.Exists(nextStagedPath);
+                status.Text = hasNextStaged
+                    ? $"检测到第 {activePatchIndex + 1}/{patchQueue.Count} 段，请暂停启动器后写入缓存"
+                    : $"检测到第 {activePatchIndex + 1}/{patchQueue.Count} 段，请暂停启动器后下载/继续";
+
+                var timer = monitorTimer;
+                timer?.Stop();
+                try
+                {
+                    var tip = hasNextStaged
+                        ? $"启动器已进入下一段串联补丁：\n{next.FromVersion} → {next.ToVersion}\n\n已为你切换到该段（保留节点勾选与测速结果），且暂存目录已有对应文件：\n{nextStagedPath}\n\n请先在 BSG 启动器里点「暂停」，等 2 秒后再点击「写入启动器缓存」。"
+                        : $"启动器已进入下一段串联补丁：\n{next.FromVersion} → {next.ToVersion}\n\n已为你切换到该段（保留节点勾选与测速结果）。暂存目录尚未发现该段文件，可先在启动器点「暂停」后由本工具下载，或直接让启动器自己下完。";
+                    MessageBox.Show(this, tip, "检测到后续补丁，请交接", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                }
+                finally
+                {
+                    if (timer is not null && monitorTimer == timer) timer.Start();
+                }
             }
-            catch (IOException) { return; }              // 被占用：下一个 tick 再试
-            catch (UnauthorizedAccessException) { return; }
-            StopStagingCleanup();
-            status.Text = "检测到安装完成，已自动清理暂存 .update";
+
+            if (monitorCleanupDone && (next is null || monitorNextNotified))
+                StopMonitor();
         }
         catch { }
+        finally { monitorBusy = false; }
     }
 
-    private static bool IsInstallFinished(string text) =>
-        text.Contains("successfully installed", StringComparison.OrdinalIgnoreCase)
-        || text.Contains("does not need update", StringComparison.OrdinalIgnoreCase)
-        || text.Contains("-> ReadyToGame", StringComparison.Ordinal);
+    private string ReadNewLogText()
+    {
+        var folder = logsBox.Text.Trim();
+        if (!Directory.Exists(folder)) return string.Empty;
+        var latest = new DirectoryInfo(folder).GetFiles("BSG_Launcher_*.log")
+            .OrderByDescending(x => x.LastWriteTimeUtc).FirstOrDefault();
+        if (latest is null) return string.Empty;
+        if (monitorLogPath is null)
+        {
+            monitorLogPath = latest.FullName;
+            monitorLogOffset = latest.Length;
+            return string.Empty;
+        }
+        if (!string.Equals(monitorLogPath, latest.FullName, StringComparison.OrdinalIgnoreCase))
+        {
+            // 跨天切换日志文件：新文件从头读
+            monitorLogPath = latest.FullName;
+            monitorLogOffset = 0;
+        }
+        if (latest.Length <= monitorLogOffset) return string.Empty;
+        using var fs = new FileStream(latest.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using var sr = new StreamReader(fs, Encoding.UTF8);
+        fs.Seek(monitorLogOffset, SeekOrigin.Begin);
+        var text = sr.ReadToEnd();
+        monitorLogOffset = fs.Length;
+        return text;
+    }
+
+    internal static bool IsPatchDownloadStarted(string text, string urlPath)
+    {
+        if (string.IsNullOrEmpty(text) || string.IsNullOrEmpty(urlPath)) return false;
+        // 仅匹配“已开始 / 已恢复”下载行，不误匹配 "is canceled" 等结束行。
+        var escaped = Regex.Escape(urlPath);
+        return Regex.IsMatch(
+            text,
+            $@"Multichannel download of\s+{escaped}\s+has been\s+(?:Started|Resumed)",
+            RegexOptions.IgnoreCase);
+    }
+
+    internal static bool IsInstallFinishedForPatch(string text, string? game, string? fromTo, bool allowReadyToGame = true)
+    {
+        if (string.IsNullOrEmpty(text)) return false;
+        var toVer = !string.IsNullOrEmpty(fromTo) ? fromTo.Split('-').LastOrDefault() : null;
+        var otherGame = string.IsNullOrEmpty(game)
+            ? null
+            : (string.Equals(game, "arena", StringComparison.OrdinalIgnoreCase) ? "eft" : "arena");
+
+        // 逐行判断，避免同批次混入其他游戏或补丁日志时产生跨行误判。
+        foreach (var rawLine in text.Split('\n'))
+        {
+            var line = rawLine.Trim();
+            if (line.Length == 0) continue;
+
+            if (line.Contains("successfully installed", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!string.IsNullOrEmpty(toVer))
+                {
+                    if (line.Contains(toVer, StringComparison.OrdinalIgnoreCase)
+                        && (otherGame is null || !Regex.IsMatch(line, $@"\b{otherGame}\.live\b", RegexOptions.IgnoreCase)))
+                        return true;
+                }
+                else if (otherGame is null || !Regex.IsMatch(line, $@"\b{otherGame}\.live\b", RegexOptions.IgnoreCase))
+                {
+                    return true;
+                }
+                continue;
+            }
+
+            if (line.Contains("does not need update", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!string.IsNullOrEmpty(toVer))
+                {
+                    if (line.Contains(toVer, StringComparison.OrdinalIgnoreCase)
+                        && (otherGame is null || !Regex.IsMatch(line, $@"\b{otherGame}\.live\b", RegexOptions.IgnoreCase)))
+                        return true;
+                }
+                else if (otherGame is null || !Regex.IsMatch(line, $@"\b{otherGame}\.live\b", RegexOptions.IgnoreCase))
+                {
+                    return true;
+                }
+                continue;
+            }
+
+            if (allowReadyToGame && line.Contains("-> ReadyToGame", StringComparison.Ordinal))
+            {
+                if (!string.IsNullOrEmpty(game))
+                {
+                    if (Regex.IsMatch(line, $@"\b{Regex.Escape(game)}\.live\b.*-> ReadyToGame", RegexOptions.IgnoreCase))
+                        return true;
+                }
+                else
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    internal static bool IsInstallFinished(string text, bool allowReadyToGame = true) =>
+        IsInstallFinishedForPatch(text, null, null, allowReadyToGame);
 }
